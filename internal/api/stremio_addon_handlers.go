@@ -1647,6 +1647,11 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 	// A stable token names the release across listings even when the URL that
 	// produced its release key has changed.
 	stableReleaseToken := stremioReleaseToken(cand)
+	// Recovery outcome is reported once per request that reaches the cached-row
+	// decision below. tryServe sets the hit side; each miss branch records why
+	// the request fell through.
+	recoveryOutcome := ""
+	recoveryReason := ""
 	tryServe := func(prev *database.ImportQueueItem, matchedBy string) (bool, error) {
 		if prev == nil {
 			return false, nil
@@ -1655,6 +1660,7 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 		if err != nil || len(streams) == 0 {
 			return false, nil
 		}
+		recoveryOutcome, recoveryReason = "hit", matchedBy
 		slog.InfoContext(ctx, "Returning cached Stremio stream",
 			"nzb_name", cand.SafeTitle, "matched_path", prev.NzbPath, "indexer", prev.Indexer,
 			"matched_by", matchedBy, "recovered_by_name", matchedBy == "release_name")
@@ -1672,6 +1678,30 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 	// release; an ambiguous name still searches instead of guessing between
 	// same-titled rows.
 	if explicitRelease || recoveredToken != "" || (normTarget != "" && recoveredByName) {
+		// Report the cached-row decision once per request. Only booleans, the
+		// stable reason and the display title leave here; the release token,
+		// NZB URL and provider URL are never logged.
+		defer func() {
+			outcome := recoveryOutcome
+			if outcome == "" {
+				outcome = "miss"
+			}
+			reason := recoveryReason
+			if reason == "" && outcome == "miss" {
+				switch {
+				case recoveredToken != "":
+					reason = "token_not_found"
+				case recoveredByName:
+					reason = "name_not_found"
+				case explicitRelease:
+					reason = "identity_not_found"
+				}
+			}
+			slog.InfoContext(ctx, "Stremio release recovery",
+				"outcome", outcome, "reason", reason,
+				"recovered_token", recoveredToken != "", "recovered_by_name", recoveredByName,
+				"explicit_release", explicitRelease, "nzb_name", cand.SafeTitle)
+		}()
 		if cachedItems, err := s.queueRepo.GetCachedStremioQueueItems(ctx, cfg.Stremio.EffectiveIncludeLibraryStreams(), cfg.Stremio.NzbTTLHours); err == nil {
 			if recoveredToken != "" {
 				// The saved link still names its release. Check the token
@@ -1679,15 +1709,27 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 				// the name, while a token minted by the old random scheme simply
 				// misses here and falls through.
 				prev := stremioSelectTokenRelease(cachedItems, recoveredToken, ttlHours)
-				if served, err := tryServe(prev, "release_token"); served {
+				if prev == nil {
+					if recoveryReason == "" {
+						recoveryReason = "token_not_found"
+					}
+				} else if served, err := tryServe(prev, "release_token"); served {
 					return err
+				} else if recoveryReason == "" {
+					recoveryReason = "serve_failed"
 				}
 			}
 			if recoveredByName {
 				prev := stremioSelectRecoveredRelease(cachedItems, normTarget,
 					requestIndexer, cand.Size, ttlHours)
-				if served, err := tryServe(prev, "release_name"); served {
+				if prev == nil {
+					if recoveryReason == "" {
+						recoveryReason = "name_not_found"
+					}
+				} else if served, err := tryServe(prev, "release_name"); served {
 					return err
+				} else if recoveryReason == "" {
+					recoveryReason = "serve_failed"
 				}
 			} else if explicitRelease {
 				// The link carries release identity, so only identity evidence
@@ -1695,6 +1737,7 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 				// stable token covers a URL that changed while the release did
 				// not, or a row written before release keys existed. Sharing the
 				// title proves nothing here and must fetch instead.
+				identityCandidate := false
 				for _, prev := range cachedItems {
 					if prev == nil || !reusableCompletedImport(prev, ttlHours) {
 						continue
@@ -1705,15 +1748,28 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 					if !keyed || storedKey != releaseKey {
 						continue
 					}
+					identityCandidate = true
 					if served, err := tryServe(prev, "release_key"); served {
 						return err
 					}
 				}
 				prev := stremioSelectTokenRelease(cachedItems, stableReleaseToken, ttlHours)
-				if served, err := tryServe(prev, "release_token"); served {
-					return err
+				if prev != nil {
+					identityCandidate = true
+					if served, err := tryServe(prev, "release_token"); served {
+						return err
+					}
+				}
+				if !identityCandidate {
+					if recoveryReason == "" {
+						recoveryReason = "identity_not_found"
+					}
+				} else if recoveryReason == "" {
+					recoveryReason = "serve_failed"
 				}
 			}
+		} else {
+			recoveryReason = "cache_unavailable"
 		}
 		if recoveredToken != "" {
 			// An import already running for this exact release is awaited
@@ -1727,6 +1783,7 @@ func (s *Server) handleStremioAddonPlay(c *fiber.Ctx) error {
 				out := s.waitForStream(ctx, active.ID, baseURL, key, cand.SafeTitle, selector, stremioPlayBudget)
 				switch out.Kind {
 				case streamOutcomeReady:
+					recoveryOutcome, recoveryReason = "hit", "active_import"
 					return c.Redirect(out.StreamURL, fiber.StatusFound)
 				case streamOutcomeFailed, streamOutcomeNoStreams:
 					// The active import ended without playable bytes; search
